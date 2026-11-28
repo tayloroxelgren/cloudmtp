@@ -3,6 +3,7 @@ name: pr-notes
 # Leaves a comment with engineering notes on every PR.
 # Not a formal review — no approvals, no blockers, just notes.
 # One comment per PR: it is updated in place on each new push.
+# The whole diff is sent. It is only cut if the model's context cannot hold it.
 
 on:
   pull_request:
@@ -50,13 +51,9 @@ jobs:
         run: |
           git fetch --no-tags origin "${{ github.base_ref }}"
           git diff "origin/${{ github.base_ref }}...HEAD" > pr.diff
-          # Cap the diff so token limits aren't blown on large PRs
-          head -c 120000 pr.diff > pr.trimmed.diff
-          if [ "$(wc -c < pr.diff)" -gt 120000 ]; then
-            echo "... (diff truncated at 120000 bytes)" >> pr.trimmed.diff
-          fi
+          echo "Diff size: $(wc -c < pr.diff) bytes"
 
-      - name: Build prompt
+      - name: Build instructions
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
@@ -72,29 +69,65 @@ jobs:
             echo "$PR_TITLE"
             echo "## PR description"
             echo "${PR_BODY:-none}"
-            echo "## Diff"
-            echo '```diff'
-            cat pr.trimmed.diff
-            echo '```'
-          } > prompt.txt
+          } > instructions.txt
 
       - name: Generate notes
         env:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           MODEL: ~z-ai/glm-flash-latest   # any OpenRouter model slug works
         run: |
-          jq -n --arg model "$MODEL" --rawfile prompt prompt.txt '{
-            model: $model,
-            messages: [{ role: "user", content: $prompt }]
-          }' > payload.json
-          status=$(curl -sS -o response.json -w "%{http_code}" \
-            https://openrouter.ai/api/v1/chat/completions \
-            -H "Authorization: Bearer $OPENROUTER_API_KEY" \
-            -H "Content-Type: application/json" \
-            --data @payload.json)
+          context=$(curl -sS https://openrouter.ai/api/v1/models \
+            | jq -r --arg model "$MODEL" '[.data[] | select(.id == $model) | .context_length] | first // empty' \
+            || true)
+          if ! [ "$context" -gt 0 ] 2>/dev/null; then
+            echo "::error::Could not look up the context length of '$MODEL' on OpenRouter."
+            exit 1
+          fi
+
+          # $1 = diff file, $2 = extra sentence for the model. Prints the HTTP status.
+          request() {
+            {
+              cat instructions.txt
+              printf '%s\n' "$2"
+              echo '## Diff'
+              echo '```diff'
+              cat "$1"
+              echo '```'
+            } > prompt.txt
+            jq -n --arg model "$MODEL" --rawfile prompt prompt.txt '{
+              model: $model,
+              messages: [{ role: "user", content: $prompt }]
+            }' > payload.json
+            curl -sS -o response.json -w "%{http_code}" \
+              https://openrouter.ai/api/v1/chat/completions \
+              -H "Authorization: Bearer $OPENROUTER_API_KEY" \
+              -H "Content-Type: application/json" \
+              --data @payload.json
+          }
+
+          # The whole diff goes in. It is only cut when the model's own tokenizer
+          # says it does not fit, since OpenRouter offers no way to count tokens up front.
+          status=$(request pr.diff "")
+          truncated=""
+
+          if [ "$status" = 400 ] \
+            && jq -r '.error | (.message // ""), (.metadata.raw // "")' response.json | grep -qiE 'context|token'; then
+            # A tokenizer never yields more tokens than bytes, so this many bytes
+            # always fits and leaves `reserve` tokens of the context for the answer.
+            reserve=$(( context / 32 ))
+            if [ "$reserve" -lt 8192 ]; then reserve=8192; fi
+            limit=$(( context - reserve ))
+            if [ "$limit" -lt $(( context / 2 )) ]; then limit=$(( context / 2 )); fi
+            total=$(wc -c < pr.diff)
+            echo "Diff exceeds the ${context}-token context; sending its first ${limit} of ${total} bytes."
+            head -c "$limit" pr.diff > pr.limited.diff
+            status=$(request pr.limited.diff "The diff below is incomplete: only its first ${limit} of ${total} bytes are shown. Say so in your notes and do not assume anything about the part you cannot see.")
+            truncated=" (diff truncated: first ${limit} of ${total} bytes)"
+          fi
+
           if [ "$status" != "200" ]; then
             echo "::error::LLM API request failed (HTTP $status)"
-            cat response.json
+            cat response.json || true
             exit 1
           fi
           jq -r '.choices[0].message.content // empty' response.json > notes.md
@@ -102,7 +135,7 @@ jobs:
             echo "::error::LLM returned empty content"
             exit 1
           fi
-          printf '\n---\n*Automated PR notes via `%s` on OpenRouter*\n' "$MODEL" >> notes.md
+          printf '\n---\n*Automated PR notes via `%s` on OpenRouter%s*\n' "$MODEL" "$truncated" >> notes.md
 
       - name: Post comment
         env:
