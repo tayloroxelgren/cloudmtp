@@ -32,6 +32,12 @@ time, feeds them back as one batch (expecting all accepted and the 17th token as
 bonus), then corrupts draft #4 and expects it rejected at index 3 with the true
 greedy token as correction.
 
+`export` mode writes the checker's greedy continuation (`--n` tokens, default
+256). A machine that cannot run the checker can draft from the same contexts and
+compare position by position to measure draft/checker agreement.
+
+`--kv TYPE` selects the KV cache type (`f16`, the default, or `q8_0`, `q4_0`, …).
+
 ## Build and run
 
 ```sh
@@ -39,16 +45,20 @@ make                      # BUILD=… TAG=… to point at another llama.cpp buil
 # a llama-server serving the model, for /tokenize and the cross-check:
 llama-server -m <model.gguf> --port 8099 -c 4096 -np 1 -t 4 --cache-ram 0
 make results              # every prompt, both modes, JSON into results/
+make results KV=q8_0 OUT=results-q8_0   # with a q8_0 KV cache (server needs -ctk q8_0 -ctv q8_0)
+make greedy               # greedy continuations into results/
 ```
 
-`make` fetches the public headers for `TAG` and compiles against `BUILD`'s
-`libllama.so`. `TAG` must be the release `BUILD` came from (`llama-server
---version`), or the struct layouts may not match. Single runs:
+`make` fetches the public headers for `TAG` with `../fetch-llama-headers.sh`
+and compiles against `BUILD`'s `libllama.so`. `TAG` must be the release `BUILD`
+came from (`llama-server --version`), or the struct layouts may not match. Single
+runs:
 
 ```sh
 ./run_probe.py --prompt-file prompts/medium.txt
 ./run_probe.py --prompt-file prompts/medium.txt --mode selfcheck
 ./run_probe.py --prompt-file prompts/long.txt --no-cross-check --raw /tmp/long.json
+./run_probe.py --prompt-file prompts/long.txt --kv q8_0 --mode export --raw /tmp/long.greedy.json
 ```
 
 The driver is standard-library Python. With the cross-check on (default) the
@@ -133,6 +143,10 @@ decoding has.
   more of the desktop's usual processes running, was up to about 20 % slower (a
   single step took 142–150 ms). Treat the figures as ±20 %.
 - The probe does not exercise the draft model, the network, or the Go server.
+- A `q8_0` KV cache, the type the checker will use, runs fine, but it changes
+  output: in one 256-token export per prompt it produced the same greedy tokens as
+  `f16` only up to token 26–30, then a different continuation. Whether that costs
+  quality is unmeasured; a perplexity run with and without it would tell.
 - The two near-tie flips are consistent with, but not proven to be caused by, the
   repacked weight kernels; `--no-repack` was not tested.
 
@@ -142,6 +156,7 @@ decoding has.
 |---|---|
 | `mtp-verify-probe.c` | the probe |
 | `run_probe.py` | driver: tokenizes via llama-server, runs the probe, prints tables, cross-checks |
-| `Makefile`, `fetch-headers.sh` | build against an existing llama.cpp build |
+| `Makefile` | build against an existing llama.cpp build |
+| `../fetch-llama-headers.sh` | download the public headers for a llama.cpp release tag |
 | `prompts/` | the three prompts of the baseline benchmark methodology |
 | `results/` | JSON from the run above |

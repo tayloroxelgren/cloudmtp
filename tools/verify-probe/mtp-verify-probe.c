@@ -13,6 +13,12 @@
 // This is a test harness, not a proposal to replace llama-server: it links the
 // stock libllama.so from the existing build and nothing else.
 //
+// Usage: mtp-verify-probe <model.gguf> [verify|selfcheck|export] [--kv TYPE] [--n N]
+//   verify (default): distributions for the candidates + timing sweep
+//   selfcheck:        batched vs sequential greedy, corrupted-draft rejection
+//   export:           --n (default 256) greedy continuation tokens as JSON
+//   --kv TYPE:        KV cache type for K and V (f16, q8_0, q4_0, ...; default f16)
+//
 // stdin:  line 1: context token ids (space separated)
 //         line 2: candidate token ids
 // stdout: JSON (single line)
@@ -146,9 +152,37 @@ static void print_top(const ent * e, int k) {
     putchar(']');
 }
 
+// KV cache type by llama.cpp's name for it
+static enum ggml_type kv_type(const char * s) {
+    if (!strcmp(s, "f32"))   return GGML_TYPE_F32;
+    if (!strcmp(s, "f16"))   return GGML_TYPE_F16;
+    if (!strcmp(s, "bf16"))  return GGML_TYPE_BF16;
+    if (!strcmp(s, "q8_0"))  return GGML_TYPE_Q8_0;
+    if (!strcmp(s, "q4_0"))  return GGML_TYPE_Q4_0;
+    if (!strcmp(s, "q4_1"))  return GGML_TYPE_Q4_1;
+    if (!strcmp(s, "q5_0"))  return GGML_TYPE_Q5_0;
+    if (!strcmp(s, "q5_1"))  return GGML_TYPE_Q5_1;
+    if (!strcmp(s, "iq4_nl")) return GGML_TYPE_IQ4_NL;
+    die("unknown --kv type (f16, q8_0, q4_0, q4_1, q5_0, q5_1, iq4_nl, f32, bf16)");
+    return GGML_TYPE_F16;
+}
+
 int main(int argc, char ** argv) {
-    if (argc < 2 || argc > 3) die("usage: mtp-verify-probe <model.gguf> [selfcheck]");
-    const char * mode = argc == 3 ? argv[2] : "";
+    if (argc < 2) die("usage: mtp-verify-probe <model.gguf> [verify|selfcheck|export] [--kv TYPE] [--n N]");
+    const char * mode    = "verify";
+    const char * kv_name = NULL;
+    int n_export = 256;
+    for (int i = 2; i < argc; i++) {
+        if (!strcmp(argv[i], "--kv") && i + 1 < argc) {
+            kv_name = argv[++i];
+        } else if (!strcmp(argv[i], "--n") && i + 1 < argc) {
+            n_export = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "verify") || !strcmp(argv[i], "selfcheck") || !strcmp(argv[i], "export")) {
+            mode = argv[i];
+        } else {
+            die("unknown argument (usage: mtp-verify-probe <model.gguf> [verify|selfcheck|export] [--kv TYPE] [--n N])");
+        }
+    }
 
     if (!getenv("VERBOSE")) llama_log_set(quiet, NULL);
     llama_backend_init();
@@ -163,6 +197,10 @@ int main(int argc, char ** argv) {
     cp.n_ctx           = 4096;
     cp.n_threads       = 4;
     cp.n_threads_batch = 4;
+    if (kv_name) {
+        cp.type_k = cp.type_v = kv_type(kv_name);
+    }
+    const char * kv_type_name = ggml_type_name(cp.type_k);
     const double t_ctx0 = now_ms();
     struct llama_context * ctx = llama_init_from_model(model, cp);
     if (!ctx) die("failed to create context");
@@ -195,6 +233,28 @@ int main(int argc, char ** argv) {
     // distribution 0: P(. | ctx), from the last prompt token's logits
     ent p0[TOPK];
     topk_of(llama_get_logits_ith(g_ctx, last_n - 1), TOPK, p0);
+
+    if (!strcmp(mode, "export")) {
+        // ---- greedy continuation, one token per decode ------------------------
+        // Lets a machine that cannot run the checker measure how often a draft
+        // model agrees with it: draft from the same context and compare.
+        if (n_export < 1 || n_export > MAX_TOK) die("--n out of range");
+        static llama_token g[MAX_TOK];
+        static float lp[MAX_TOK];
+        g[0]  = p0[0].id;
+        lp[0] = p0[0].lp;
+        const double t0 = now_ms();
+        greedy_seq(n_ctx_t, n_export, g, lp, NULL);
+        const double t_gen = now_ms() - t0;
+        printf("{\"mode\":\"export\",\"n_ctx_tokens\":%d,\"kv_type\":\"%s\",\"prefill_ms\":%.1f,\"greedy\":[",
+               n_ctx_t, kv_type_name, t_pre);
+        for (int i = 0; i < n_export; i++) printf("%s%d", i ? "," : "", g[i]);
+        printf("],\"logprobs\":[");
+        for (int i = 0; i < n_export; i++) printf("%s%.5f", i ? "," : "", lp[i]);
+        printf("],\"decode_ms\":%.1f,\"decode_tokens_per_second\":%.2f}\n",
+               t_gen, (n_export - 1) / (t_gen / 1000.0));
+        return 0;
+    }
 
     if (!strcmp(mode, "selfcheck")) {
         // ---- reference: greedy stream, one token per decode -------------------
@@ -239,7 +299,7 @@ int main(int argc, char ** argv) {
         const int rejected  = (e2[0].id != c[3]);
         const int corr_ok   = (e2[0].id == g[3]);
 
-        printf("{\"mode\":\"selfcheck\",\"n_ctx_tokens\":%d,\"greedy\":[", n_ctx_t);
+        printf("{\"mode\":\"selfcheck\",\"n_ctx_tokens\":%d,\"kv_type\":\"%s\",\"greedy\":[", n_ctx_t, kv_type_name);
         for (int i = 0; i <= NSELF; i++) printf("%s%d", i ? "," : "", g[i]);
         printf("],\"batch\":{\"drafts_accepted\":%d,\"of\":%d,\"bonus\":%d,\"bonus_matches_sequential\":%s,"
                "\"first_mismatch_decides\":%d,\"max_abs_logprob_diff_batched_vs_sequential\":%.6f},\"positions\":[",
@@ -271,9 +331,10 @@ int main(int argc, char ** argv) {
         reject_at   = 0;
         correction  = p0[0].id;
     }
-    printf("{\"n_ctx_tokens\":%d,\"prefill_ms\":%.1f,\"n_cand\":%d,\"verify_ms\":%.1f,\"n_vocab\":%d,"
+    printf("{\"n_ctx_tokens\":%d,\"prefill_ms\":%.1f,\"n_cand\":%d,\"verify_ms\":%.1f,\"n_vocab\":%d,\"kv_type\":\"%s\","
            "\"positions\":[{\"decides\":0,\"cand\":%d,\"match\":%s,\"top\":",
-           n_ctx_t, t_pre, n_cand, t_verify, g_n_vocab, cand[0], p0[0].id == cand[0] ? "true" : "false");
+           n_ctx_t, t_pre, n_cand, t_verify, g_n_vocab, kv_type_name,
+           cand[0], p0[0].id == cand[0] ? "true" : "false");
     print_top(p0, TOPK);
     for (int i = 0; i < n_cand; i++) {
         ent e[TOPK];

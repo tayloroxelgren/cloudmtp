@@ -5,17 +5,20 @@ Standard library only. Needs:
   * a llama.cpp build directory that provides libllama.so (see the Makefile)
   * the checker model (.gguf)
   * a llama-server serving that model, for /tokenize, /detokenize and the
-    cross-check of the probe's logits against llama-server's own
+    cross-check of the probe's logits against llama-server's own. With --kv other
+    than f16, start it with the same KV cache types (-ctk TYPE -ctv TYPE).
 
 Usage:
   run_probe.py --prompt-file prompts/medium.txt                    # verify + timing sweep + cross-check
   run_probe.py --prompt-file prompts/medium.txt --mode selfcheck    # losslessness self-check
-  run_probe.py --prompt-file prompts/long.txt --no-cross-check --raw results/long.json
+  run_probe.py --prompt-file prompts/long.txt --kv q8_0             # same, with a q8_0 KV cache
+  run_probe.py --prompt-file prompts/long.txt --mode export --raw results/long.greedy.json
 
-With the cross-check on (the default), the candidate tokens are llama-server's own
+With the cross-check on (the default) the candidate tokens are llama-server's own
 greedy continuation of the prompt, so every position should be accepted and the
 probe's distributions should agree with what the server reported for the same tokens.
 """
+
 import argparse
 import json
 import os
@@ -53,11 +56,18 @@ def pieces(server, ids):
     return post(server, "/detokenize", {"tokens": ids, "special": True})["content"]
 
 
-def run_probe(model, ctx, cand, mode=""):
+def run_probe(model, ctx, cand, mode="", kv=None, n=None):
+    cmd = [PROBE, model]
+    if mode:
+        cmd.append(mode)
+    if kv:
+        cmd += ["--kv", kv]
+    if n:
+        cmd += ["--n", str(n)]
     stdin = " ".join(map(str, ctx)) + "\n" + " ".join(map(str, cand)) + "\n"
     t0 = time.perf_counter()
     try:
-        r = subprocess.run([PROBE, model, mode], input=stdin, capture_output=True, text=True, timeout=3600)
+        r = subprocess.run(cmd, input=stdin, capture_output=True, text=True, timeout=3600)
     except FileNotFoundError:
         sys.exit(f"{PROBE} not found - run `make` first")
     if r.returncode != 0:
@@ -75,11 +85,11 @@ def server_greedy(server, text, n):
     return content
 
 
-def cross_check(server, model, text, n_drafts):
+def cross_check(server, model, text, n_drafts, kv):
     gen = server_greedy(server, text, n_drafts + 1)
     ids = [g["id"] for g in gen]
     lps = [g["logprob"] for g in gen]
-    res, wall = run_probe(model, tokenize(server, text), ids[:n_drafts])  # default mode: verify + timing sweep
+    res, wall = run_probe(model, tokenize(server, text), ids[:n_drafts], kv=kv)  # verify + timing sweep
     tops = [p["top"][0] for p in res["positions"]]  # n_drafts + 1 distributions
     cc = {
         "server_ids": ids,
@@ -97,7 +107,7 @@ def tok(server, tok_id):
 
 
 def print_verify_report(name, res, cc, wall, server):
-    print(f"== {name}: {res['n_ctx_tokens']} context tokens ==")
+    print(f"== {name}: {res['n_ctx_tokens']} context tokens, KV cache {res['kv_type']} ==")
     if cc:
         print(f"cross-check vs llama-server ({N_DRAFTS} drafts + bonus, greedy):")
         print(f"   {'decides':>7}  {'server id  token':<28} {'lp':>7}   {'probe id  token':<28} {'lp':>7}  {'|dlp|':>6}")
@@ -123,7 +133,7 @@ def print_verify_report(name, res, cc, wall, server):
 
 def print_selfcheck_report(name, res, wall, server):
     b, c = res["batch"], res["corrupt"]
-    print(f"== {name} self-check: {res['n_ctx_tokens']} context tokens ==")
+    print(f"== {name} self-check: {res['n_ctx_tokens']} context tokens, KV cache {res['kv_type']} ==")
     print("greedy continuation (one token per decode):")
     print("   " + "".join(pieces(server, [t]) for t in res["greedy"]))
     print(f"same tokens fed back as one {b['of']}-draft batch: accepted {b['drafts_accepted']} of {b['of']}, "
@@ -142,12 +152,23 @@ def print_selfcheck_report(name, res, wall, server):
     print(f"({wall:.0f} s)")
 
 
+def print_export_report(name, res, wall, server):
+    g = res["greedy"]
+    print(f"== {name} export: {res['n_ctx_tokens']} context tokens, KV cache {res['kv_type']} ==")
+    print(f"greedy continuation: {len(g)} tokens at {res['decode_tokens_per_second']:.1f} tok/s "
+          f"({res['decode_ms'] / max(len(g) - 1, 1):.0f} ms per token)")
+    print("   " + "".join(pieces(server, g[:48])) + " ...")
+    print(f"({wall:.0f} s)")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", default=os.path.expanduser("~/Desktop/gemma-4-E4B-it-Q4_K_M.gguf"))
     ap.add_argument("--server", default="http://127.0.0.1:8099", help="llama-server serving the model")
     ap.add_argument("--prompt-file", required=True)
-    ap.add_argument("--mode", choices=["verify", "selfcheck"], default="verify")
+    ap.add_argument("--mode", choices=["verify", "selfcheck", "export"], default="verify")
+    ap.add_argument("--kv", default="f16", help="KV cache type: f16 (default), q8_0, q4_0, ...")
+    ap.add_argument("--n", type=int, default=256, help="number of tokens for --mode export")
     ap.add_argument("--no-cross-check", action="store_true",
                     help="use --candidates instead of the server's own continuation")
     ap.add_argument("--candidates", default="The main events", help="candidate text for --no-cross-check")
@@ -157,19 +178,23 @@ def main():
     model = os.path.expanduser(a.model)
     text = open(a.prompt_file, encoding="utf-8").read()  # exact text: nothing is stripped
     name = os.path.splitext(os.path.basename(a.prompt_file))[0]
+    ctx = tokenize(a.server, text)
 
     if a.mode == "selfcheck":
-        res, wall = run_probe(model, tokenize(a.server, text), tokenize(a.server, "x", add_special=False), "selfcheck")
+        res, wall = run_probe(model, ctx, tokenize(a.server, "x", add_special=False), "selfcheck", kv=a.kv)
         print_selfcheck_report(name, res, wall, a.server)
         out = res
+    elif a.mode == "export":
+        res, wall = run_probe(model, ctx, [0], "export", kv=a.kv, n=a.n)
+        print_export_report(name, res, wall, a.server)
+        out = {"prompt_file": os.path.basename(a.prompt_file), "export": res}
     else:
         if a.no_cross_check:
-            ctx = tokenize(a.server, text)
             cand = tokenize(a.server, a.candidates, add_special=False)
-            res, wall = run_probe(model, ctx, cand)
+            res, wall = run_probe(model, ctx, cand, kv=a.kv)
             cc = None
         else:
-            res, cc, wall = cross_check(a.server, model, text, N_DRAFTS)
+            res, cc, wall = cross_check(a.server, model, text, N_DRAFTS, a.kv)
         print_verify_report(name, res, cc, wall, a.server)
         out = {"prompt_file": os.path.basename(a.prompt_file), "cross_check": cc, "probe": res}
 
