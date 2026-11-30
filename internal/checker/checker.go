@@ -91,14 +91,17 @@ func (s *Service) Verify(req *protocol.VerifyRequest) (*protocol.VerifyResponse,
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	seq, err := s.session(req.Session)
-	if err != nil {
-		return nil, err
-	}
-	held := s.core.Len(seq)
-	if req.NPast > held {
-		return nil, fmt.Errorf("%w: session %q holds %d, n_past is %d (it may have been evicted)",
-			ErrOutOfSync, req.Session, held, req.NPast)
+	// Refuse before touching any session, so a request that cannot be served
+	// never evicts a live one. A stale n_past is the caller's problem, so it is
+	// reported before the size of the request is looked at.
+	if el, ok := s.sessions[req.Session]; ok {
+		if held := s.core.Len(el.Value.(*session).seq); req.NPast > held {
+			return nil, fmt.Errorf("%w: session %q holds %d, n_past is %d",
+				ErrOutOfSync, req.Session, held, req.NPast)
+		}
+	} else if req.NPast > 0 {
+		return nil, fmt.Errorf("%w: session %q is not cached but n_past is %d; it may have been evicted, resend its context",
+			ErrOutOfSync, req.Session, req.NPast)
 	}
 
 	tokens := make([]int32, 0, len(req.Committed)+len(req.Drafts))
@@ -108,7 +111,12 @@ func (s *Service) Verify(req *protocol.VerifyRequest) (*protocol.VerifyResponse,
 		return nil, fmt.Errorf("%w: %d held and %d new tokens exceed the %d token context",
 			ErrContextFull, req.NPast, len(tokens), s.core.CtxLen())
 	}
-	if req.NPast < held {
+
+	seq, err := s.session(req.Session)
+	if err != nil {
+		return nil, err
+	}
+	if req.NPast < s.core.Len(seq) {
 		if err := s.core.Truncate(seq, req.NPast); err != nil {
 			return nil, fmt.Errorf("truncating session %q to %d: %w", req.Session, req.NPast, err)
 		}

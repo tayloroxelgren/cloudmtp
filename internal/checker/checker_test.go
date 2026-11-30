@@ -269,6 +269,36 @@ func TestNPastBeyondTheCacheIsOutOfSync(t *testing.T) {
 	}
 }
 
+func TestRefusedRequestDoesNotEvict(t *testing.T) {
+	core := newFakeCore(100, chain)
+	svc := NewService(core, 2, 16)
+	prefill(t, svc, "a", []int32{10, 11})
+	prefill(t, svc, "b", []int32{20, 21})
+
+	// an unknown session that claims a cache is refused without being created
+	_, err := svc.Verify(&protocol.VerifyRequest{Session: "zzz", NPast: 3, Committed: []int32{1}})
+	if !isErr(err, ErrOutOfSync) {
+		t.Fatalf("unknown session with n_past: err = %v, want ErrOutOfSync", err)
+	}
+	// so is an evicted session coming back with a stale n_past
+	prefill(t, svc, "c", []int32{30, 31}) // the cache is full: a, the least recently used, goes
+	_, err = svc.Verify(&protocol.VerifyRequest{Session: "a", NPast: 1, Committed: []int32{11}})
+	if !isErr(err, ErrOutOfSync) {
+		t.Fatalf("evicted session: err = %v, want ErrOutOfSync", err)
+	}
+
+	// neither refusal cost a live session its cache
+	if resp, err := svc.Verify(&protocol.VerifyRequest{Session: "b", NPast: 1, Committed: []int32{21}, Drafts: []int32{22}}); err != nil || resp.Bonus != 23 {
+		t.Errorf("b lost its cache: %+v, %v", resp, err)
+	}
+	if resp, err := svc.Verify(&protocol.VerifyRequest{Session: "c", NPast: 1, Committed: []int32{31}}); err != nil || resp.NPast != 1 {
+		t.Errorf("c lost its cache: %+v, %v", resp, err)
+	}
+	if svc.Sessions() != 2 {
+		t.Errorf("%d sessions cached, want 2", svc.Sessions())
+	}
+}
+
 func TestContextFull(t *testing.T) {
 	core := newFakeCore(5, chain)
 	svc := NewService(core, 2, 16)
