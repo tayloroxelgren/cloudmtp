@@ -37,7 +37,7 @@ Only candidate token IDs and acceptance results cross the network; the checker k
 
 ## The checker adapter (`mtp-checker`)
 
-Stock `llama-server` cannot score a prompt's own positions (`echo` is ignored on b12887; `logprobs` covers generated tokens only), so the checker is its own small program. It runs on the server machine next to llama-server, loads e4b through that build's `libllama`, and answers the same HTTP contract the orchestrator serves — so the machine can be queried directly or through the orchestrator. [tools/verify-probe](tools/verify-probe/README.md) proved the route on the checker hardware.
+Stock `llama-server` cannot score a prompt's own positions (`echo` is ignored on b12887; `logprobs` covers generated tokens only), so the checker is its own small program. It runs on the server machine next to llama-server, loads e4b through that build's `libllama`, and answers the same HTTP contract the orchestrator serves — so the machine can be queried directly or through the orchestrator.
 
 - **Shape** — one process with a 64k `q8_0` KV cache over e4b (Q4_K_M). It does not hold a copy of the model of its own: the weights stay in the memory-mapped model file, which a llama-server started with `--no-repack` on the same file shares, so the checker adds only its cache (about 2 GB). Sessions share the cache; when it or the session limit is full, the least recently used session is evicted. Both programs listen on every interface (`:8098`, `:8080`) so the draft machine can reach them; there is no authentication, so keep them on the LAN.
 - **Protocol** — `POST /verify` takes `{"session", "n_past", "committed": [ids], "drafts": [ids]}` and returns `{"accepted", "emitted": [ids], "n_past", "checker_ms"}`. `emitted` is the accepted drafts plus the checker's own next token (the correction, or a bonus when all drafts pass), and the client appends it to its context. The checker owns each session's state, so a request carries only what is new: `n_past` is the previous verdict's, and `committed` is new text such as a user turn. `n_past: 0` starts the session (over) with its whole context in `committed`. A mismatched `n_past`, or a session that was evicted, gets 409 and the client starts over. Resending a request whose answer was lost is safe: the checker answers it again rather than applying it twice. `GET /health` reports the context size.
@@ -68,7 +68,7 @@ accepted tokens / (draft time + verification time + network time)
 
 compared against standalone E4B tokens/sec, with greedy decoding and a shared tokenizer. E4B verification time versus draft-token count is the decisive measurement: it shows how well weight loading amortizes and where the sweet spot sits on CPU hardware.
 
-Acceptance rate is measured on the draft machine: e2b does not run on the checker's dev machine, so the checker exports its greedy continuations for the benchmark prompts and the draft machine drafts from the same contexts, compared position by position.
+Acceptance rate is measured from the draft machine, since e2b does not run on the checker's machine: it drafts with e2b and sends the drafts to the checker over the LAN, which reports how many e4b accepts.
 
 ## Known challenges
 

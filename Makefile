@@ -29,8 +29,14 @@ bin/mtp-server: $(SRC)
 bin/mtp-checker: $(SRC) $(INC)/.$(TAG)
 	$(LLAMA) $(GO) build -tags llama -ldflags "-X main.backendDir=$(ABUILD)" -o $@ ./cmd/mtp-checker
 
+# llama.cpp's headers, from the release that built BUILD so the structs match
 $(INC)/.$(TAG):
-	tools/fetch-llama-headers.sh $(TAG) $(INC) && touch $@
+	mkdir -p $(INC)
+	for f in include/llama.h ggml/include/ggml.h ggml/include/ggml-cpu.h ggml/include/ggml-backend.h \
+	         ggml/include/ggml-opt.h ggml/include/ggml-alloc.h ggml/include/gguf.h; do \
+	    curl -fsSL -o $(INC)/$$(basename $$f) https://raw.githubusercontent.com/ggml-org/llama.cpp/$(TAG)/$$f || exit 1; \
+	done
+	touch $@
 
 test:
 	$(GO) vet ./...
