@@ -1,9 +1,10 @@
-# Builds the CloudMTP checker. It links the llama.cpp build in BUILD, so it is
-# compiled on the checker machine.
+# Builds the two CloudMTP programs. The orchestrator is plain Go; the checker
+# links the llama.cpp build in BUILD, so it is compiled on the checker machine.
 #
 #   make                      both programs into bin/
 #   make test                 unit tests (no model needed)
 #   make integration          checker tests against the real model in MODEL
+#   make smoke                start both on the real model, drive rounds, poll
 #
 # BUILD must contain libllama.so and libggml-cpu-*.so; TAG is the llama.cpp
 # release BUILD came from (see `llama-server --version`).
@@ -24,9 +25,13 @@ ABUILD     := $(abspath $(BUILD))
 CHECKER_ENV := CGO_CFLAGS="-I$(CURDIR)/internal/checker/inc" \
                CGO_LDFLAGS="-L$(ABUILD) -lllama -lggml -lggml-base -lm -Wl,-rpath,$(ABUILD)"
 
-.PHONY: all test integration clean
+.PHONY: all test integration smoke clean
 
-all: bin/mtp-checker
+all: bin/mtp-server bin/mtp-checker
+
+bin/mtp-server: $(GO_SOURCES)
+	@mkdir -p bin
+	$(GO) build -o $@ ./cmd/mtp-server
 
 internal/checker/inc/.tag-$(TAG): tools/fetch-llama-headers.sh
 	tools/fetch-llama-headers.sh $(TAG) internal/checker/inc
@@ -44,6 +49,10 @@ test:
 
 integration: bin/mtp-checker
 	env $(CHECKER_ENV) MTP_MODEL=$(MODEL) MTP_BACKEND_DIR=$(ABUILD) $(GO) test -tags llama -count=1 -v ./internal/checker -run Llama
+
+smoke: bin/mtp-server bin/mtp-checker
+	chmod +x scripts/smoke.sh
+	./scripts/smoke.sh bin $(MODEL) $(ABUILD)
 
 clean:
 	rm -rf bin internal/checker/inc
