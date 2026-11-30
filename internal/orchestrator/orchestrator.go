@@ -6,8 +6,10 @@ package orchestrator
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -40,18 +42,18 @@ type entry struct {
 //	GET  /health            {"ok":true,"checker":"ok"}
 //
 // The checker's errors pass through with their status; 502 means it could not
-// be reached or answered garbage.
-func NewHandler(checkerURL string) http.Handler {
-	s := &server{
-		checker: strings.TrimRight(checkerURL, "/"),
-		client:  &http.Client{Timeout: time.Minute},
-		stats:   map[string]*entry{},
+// be reached or answered garbage. A round has no time limit, since a long prompt
+// takes minutes to prefill; a client that gives up can resend the request.
+func NewHandler(checkerURL string) (http.Handler, error) {
+	if u, err := url.Parse(checkerURL); err != nil || u.Scheme == "" || u.Host == "" {
+		return nil, fmt.Errorf("checker address %q: want http://host:port", checkerURL)
 	}
+	s := &server{checker: strings.TrimRight(checkerURL, "/"), client: &http.Client{}, stats: map[string]*entry{}}
 	mux := http.NewServeMux()
 	mux.HandleFunc("POST /verify", s.verify)
 	mux.HandleFunc("GET /status", s.status)
 	mux.HandleFunc("GET /health", s.health)
-	return mux
+	return mux, nil
 }
 
 func (s *server) verify(w http.ResponseWriter, r *http.Request) {
@@ -85,15 +87,18 @@ func (s *server) record(v *protocol.Verdict) {
 	defer s.mu.Unlock()
 	s.tick++
 	e := s.stats[v.Session]
+	if e != nil && e.Last.NPast == v.NPast && e.Last.CheckerMS == v.CheckerMS {
+		return // the checker answered a resent request again
+	}
 	if e == nil {
 		if len(s.stats) >= maxTracked {
-			oldest := v.Session
-			for id, o := range s.stats {
-				if oldest == v.Session || o.seen < s.stats[oldest].seen {
-					oldest = id
+			var oldest *entry
+			for _, o := range s.stats {
+				if oldest == nil || o.seen < oldest.seen {
+					oldest = o
 				}
 			}
-			delete(s.stats, oldest)
+			delete(s.stats, oldest.Session)
 		}
 		e = &entry{Status: protocol.Status{Session: v.Session}}
 		s.stats[v.Session] = e

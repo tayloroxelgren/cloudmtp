@@ -36,9 +36,9 @@ func newService(t *testing.T, sessions int) *checker.Service {
 	return checker.NewService(core, sessions, 4)
 }
 
-func round(t *testing.T, svc *checker.Service, session string, committed, drafts []int32) *protocol.Verdict {
+func round(t *testing.T, svc *checker.Service, session string, nPast int, committed, drafts []int32) *protocol.Verdict {
 	t.Helper()
-	v, err := svc.Verify(&protocol.Request{Session: session, Committed: committed, Drafts: drafts})
+	v, err := svc.Verify(&protocol.Request{Session: session, NPast: &nPast, Committed: committed, Drafts: drafts})
 	if err != nil {
 		t.Fatalf("%s: %v", session, err)
 	}
@@ -48,22 +48,23 @@ func round(t *testing.T, svc *checker.Service, session string, committed, drafts
 func TestRoundsAndEviction(t *testing.T) {
 	svc := newService(t, 2)
 
-	if v := round(t, svc, "a", prompt, nil); fmt.Sprint(v.Emitted) != fmt.Sprint([]int32{paris}) || v.NPast != 6 {
+	if v := round(t, svc, "a", 0, prompt, nil); fmt.Sprint(v.Emitted) != fmt.Sprint([]int32{paris}) || v.NPast != 6 {
 		t.Errorf("prompt only: %+v, want \" Paris\"", v)
 	}
 	// "." is right, " Paris" again is not
-	if v := round(t, svc, "a", nil, []int32{period, paris}); v.Accepted != 1 || v.Emitted[0] != period || v.NPast != 8 {
+	if v := round(t, svc, "a", 6, nil, []int32{period, paris}); v.Accepted != 1 || v.Emitted[0] != period || v.NPast != 8 {
 		t.Errorf("one right draft, one wrong: %+v", v)
 	}
 	// the same text as one batch
-	if v := round(t, svc, "b", prompt, []int32{paris, period}); v.Accepted != 2 || v.NPast != 8 {
+	if v := round(t, svc, "b", 0, prompt, []int32{paris, period}); v.Accepted != 2 || v.NPast != 8 {
 		t.Errorf("prompt and drafts in one batch: %+v", v)
 	}
 	// a third session evicts a and reuses its sequence from scratch
-	if v := round(t, svc, "c", prompt, []int32{paris}); v.Accepted != 1 || v.Emitted[1] != period {
+	if v := round(t, svc, "c", 0, prompt, []int32{paris}); v.Accepted != 1 || v.Emitted[1] != period {
 		t.Errorf("on a reused sequence: %+v", v)
 	}
-	if _, err := svc.Verify(&protocol.Request{Session: "a", Drafts: []int32{paris}}); !errors.Is(err, checker.ErrUnknownSession) {
+	eight := 8
+	if _, err := svc.Verify(&protocol.Request{Session: "a", NPast: &eight, Drafts: []int32{paris}}); !errors.Is(err, checker.ErrOutOfSync) {
 		t.Errorf("a should be evicted: %v", err)
 	}
 }
@@ -77,20 +78,20 @@ func TestPiecesMatchOneBatch(t *testing.T) {
 	}
 
 	// in pieces, with a rejected draft in between that must leave no trace
-	first := round(t, svc, "pieces", long[:100], []int32{0})
+	first := round(t, svc, "pieces", 0, long[:100], []int32{0})
 	if first.Accepted != 0 {
 		t.Fatalf("token 0 accepted as a draft: %+v", first)
 	}
-	pieces := round(t, svc, "pieces", long[100:], nil)
+	pieces := round(t, svc, "pieces", first.NPast, long[100:], nil)
 	// the same tokens in one batch
 	whole := append(append(append([]int32{}, long[:100]...), first.Emitted[0]), long[100:]...)
-	one := round(t, svc, "one", whole, nil)
+	one := round(t, svc, "one", 0, whole, nil)
 	if fmt.Sprint(one.Emitted, one.NPast) != fmt.Sprint(pieces.Emitted, pieces.NPast) {
 		t.Fatalf("one batch %+v, pieces %+v", one, pieces)
 	}
 
 	drafts := []int32{pattern[0], pattern[1], 99, pattern[3]}
-	a, b := round(t, svc, "pieces", nil, drafts), round(t, svc, "one", nil, drafts)
+	a, b := round(t, svc, "pieces", pieces.NPast, nil, drafts), round(t, svc, "one", one.NPast, nil, drafts)
 	if fmt.Sprint(a.Accepted, a.Emitted, a.NPast) != fmt.Sprint(b.Accepted, b.Emitted, b.NPast) {
 		t.Errorf("the same round over both caches: %+v vs %+v", a, b)
 	}

@@ -44,15 +44,16 @@ func call(t *testing.T, srv *httptest.Server, method, path, body string) string 
 func TestRoundsThroughTheCheckerCanBePolled(t *testing.T) {
 	chk := httptest.NewServer(checker.NewHandler(checker.NewService(countingCore{}, 2, 4)))
 	defer chk.Close()
-	srv := httptest.NewServer(NewHandler(chk.URL + "/"))
+	srv := httptest.NewServer(mustHandler(t, chk.URL+"/"))
 	defer srv.Close()
 
 	for _, tc := range []struct{ body, want string }{
-		{`{"session":"s","committed":[10,11]}`, `200 {"session":"s","accepted":0,"emitted":[12],"n_past":2,`},
-		{`{"session":"s","drafts":[13,14]}`, `200 {"session":"s","accepted":2,"emitted":[13,14,15],"n_past":5,`},
-		{`{"session":"s","drafts":[99]}`, `200 {"session":"s","accepted":0,"emitted":[16],"n_past":6,`},
-		{`{"session":"t","drafts":[1]}`, `409 {"error":"unknown session \"t\"`}, // the checker's errors pass through
-		{`{"session":"s","nope":1}`, `400 {"error":"json: unknown field \"nope\""}`},
+		{`{"session":"s","n_past":0,"committed":[10,11]}`, `200 {"session":"s","accepted":0,"emitted":[12],"n_past":2,`},
+		{`{"session":"s","n_past":2,"drafts":[13,14]}`, `200 {"session":"s","accepted":2,"emitted":[13,14,15],"n_past":5,`},
+		{`{"session":"s","n_past":5,"drafts":[99]}`, `200 {"session":"s","accepted":0,"emitted":[16],"n_past":6,`},
+		{`{"session":"s","n_past":5,"drafts":[99]}`, `200 {"session":"s","accepted":0,"emitted":[16],"n_past":6,`}, // resent: answered again
+		{`{"session":"t","n_past":3,"drafts":[1]}`, `409 {"error":"out of sync: session \"t\"`},                    // the checker's errors pass through
+		{`{"session":"s","n_past":6,"nope":1}`, `400 {"error":"json: unknown field \"nope\""}`},
 	} {
 		if got := call(t, srv, "POST", "/verify", tc.body); !strings.HasPrefix(got, tc.want) {
 			t.Errorf("%s:\n got %s\nwant %s...", tc.body, got, tc.want)
@@ -75,10 +76,10 @@ func TestRoundsThroughTheCheckerCanBePolled(t *testing.T) {
 func TestCheckerDown(t *testing.T) {
 	chk := httptest.NewServer(http.NotFoundHandler())
 	chk.Close()
-	srv := httptest.NewServer(NewHandler(chk.URL))
+	srv := httptest.NewServer(mustHandler(t, chk.URL))
 	defer srv.Close()
 
-	if got := call(t, srv, "POST", "/verify", `{"session":"s","drafts":[1]}`); !strings.HasPrefix(got, `502 {"error":"checker: `) {
+	if got := call(t, srv, "POST", "/verify", `{"session":"s","n_past":0,"committed":[1]}`); !strings.HasPrefix(got, `502 {"error":"checker: `) {
 		t.Errorf("verify: %s", got)
 	}
 	if got := call(t, srv, "GET", "/health", ""); !strings.Contains(got, "connection refused") {
@@ -86,10 +87,25 @@ func TestCheckerDown(t *testing.T) {
 	}
 }
 
+func mustHandler(t *testing.T, checkerURL string) http.Handler {
+	t.Helper()
+	h, err := NewHandler(checkerURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return h
+}
+
+func TestBadCheckerAddress(t *testing.T) {
+	if _, err := NewHandler("localhost:8098"); err == nil {
+		t.Error("an address without a scheme should be refused")
+	}
+}
+
 func TestStatsAreBounded(t *testing.T) {
 	s := &server{stats: map[string]*entry{}}
 	for i := 0; i <= maxTracked; i++ {
-		s.record(&protocol.Verdict{Session: fmt.Sprint(i)})
+		s.record(&protocol.Verdict{Session: fmt.Sprint(i), NPast: 1})
 	}
 	if _, ok := s.stats["0"]; len(s.stats) != maxTracked || ok {
 		t.Errorf("%d sessions tracked, the oldest still there: %v", len(s.stats), ok)

@@ -97,7 +97,11 @@ func New(model string, ctxLen, maxSeq, maxOutputs, threads int, kvType, backendD
 	if kv < 0 {
 		return nil, fmt.Errorf("unknown KV cache type %q", kvType)
 	}
-	m := C.llama_model_load_from_file(cModel, C.llama_model_default_params())
+	// Without repacking, the weights stay in the mmapped model file, so their
+	// pages are shared with a llama-server serving the same file (--no-repack).
+	mp := C.llama_model_default_params()
+	mp.use_extra_bufts = false
+	m := C.llama_model_load_from_file(cModel, mp)
 	if m == nil {
 		return nil, fmt.Errorf("cannot load model %s", model)
 	}

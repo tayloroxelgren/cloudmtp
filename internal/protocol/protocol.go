@@ -9,11 +9,14 @@ import (
 )
 
 // Request is one round. The checker remembers each session's context, so a
-// request carries only what is new: Committed is the whole context for a new
-// session (or one the checker answered 409 for), new text such as a user turn
-// later, and empty otherwise. Drafts are the candidates to verify.
+// request carries only what is new. NPast is required: the n_past of the
+// previous verdict, or 0 to start the session (over) with its whole context in
+// Committed. Later, Committed is new text such as a user turn, and usually
+// empty. Drafts are the candidates to verify. Resending a request after a lost
+// answer is safe: the checker answers it again instead of applying it twice.
 type Request struct {
 	Session   string  `json:"session"`
+	NPast     *int    `json:"n_past"`
 	Committed []int32 `json:"committed,omitempty"`
 	Drafts    []int32 `json:"drafts,omitempty"`
 }

@@ -39,18 +39,19 @@ Only candidate token IDs and acceptance results cross the network; the checker k
 
 Stock `llama-server` cannot score a prompt's own positions (`echo` is ignored on b12887; `logprobs` covers generated tokens only), so the checker is its own small program. It runs on the server machine next to llama-server, loads e4b through that build's `libllama`, and answers the same HTTP contract the orchestrator serves — so the machine can be queried directly or through the orchestrator. [tools/verify-probe](tools/verify-probe/README.md) proved the route on the checker hardware.
 
-- **Shape** — one process holding e4b (Q4_K_M) with a 64k context and a `q8_0` KV cache (8.8 GB resident). Sessions share the cache; the least recently used is evicted.
-- **Protocol** — `POST /verify` takes `{"session", "committed": [ids], "drafts": [ids]}` and returns `{"accepted", "emitted": [ids], "n_past", "checker_ms"}`. `emitted` is the accepted drafts plus the checker's own next token (the correction, or a bonus when all drafts pass), and the client appends it to its context. The checker owns each session's state, so `committed` is only new text: the whole context for a new session, a user turn later. An unknown or evicted session gets 409, and the client resends its whole context. `GET /health` reports the context size.
+- **Shape** — one process with a 64k `q8_0` KV cache over e4b (Q4_K_M). It does not hold a copy of the model of its own: the weights stay in the memory-mapped model file, which a llama-server started with `--no-repack` on the same file shares, so the checker adds only its cache (about 2 GB). Sessions share the cache; when it or the session limit is full, the least recently used session is evicted. Both programs listen on every interface (`:8098`, `:8080`) so the draft machine can reach them; there is no authentication, so keep them on the LAN.
+- **Protocol** — `POST /verify` takes `{"session", "n_past", "committed": [ids], "drafts": [ids]}` and returns `{"accepted", "emitted": [ids], "n_past", "checker_ms"}`. `emitted` is the accepted drafts plus the checker's own next token (the correction, or a bonus when all drafts pass), and the client appends it to its context. The checker owns each session's state, so a request carries only what is new: `n_past` is the previous verdict's, and `committed` is new text such as a user turn. `n_past: 0` starts the session (over) with its whole context in `committed`. A mismatched `n_past`, or a session that was evicted, gets 409 and the client starts over. Resending a request whose answer was lost is safe: the checker answers it again rather than applying it twice. `GET /health` reports the context size.
 - **One round** — the checker decodes the last emitted token, any new text and the drafts in a single batch, judges each draft against the model's most likely token there (strict greedy) and trims the cache to the accepted drafts. The last emitted token waits outside the cache to lead the next batch, so no position is decoded twice and a round is K+1 tokens.
 - **Orchestrator** (`mtp-server`) — forwards rounds to the checker, returns its verdicts and errors unchanged, and keeps per-session counts for `GET /status`. `GET /health` reports whether the checker answers.
 - **Build and tests** — `make` builds both. The checker needs `gcc` and the llama.cpp build's `libllama.so`; its headers are fetched for the build's release tag. `make test` needs no model, `make integration` runs the checker on the real model, `make smoke` drives both with curl.
 
 ```sh
 make
-bin/mtp-checker -model ~/Desktop/gemma-4-E4B-it-Q4_K_M.gguf -backend-dir ~/Desktop/llama-cpu/llama-b12887 &
+llama-server -m ~/Desktop/gemma-4-E4B-it-Q4_K_M.gguf --no-repack ... &  # optional; --no-repack lets the checker share its weights
+bin/mtp-checker -model ~/Desktop/gemma-4-E4B-it-Q4_K_M.gguf &
 bin/mtp-server &
-curl -s localhost:8080/verify -d '{"session":"s","committed":[2,818,5279,529,7001,563],"drafts":[9079]}'  # "<bos>The capital of France is" + " Paris"
-curl -s localhost:8080/verify -d '{"session":"s","drafts":[108]}'                                     # later rounds carry drafts only
+curl -s localhost:8080/verify -d '{"session":"s","n_past":0,"committed":[2,818,5279,529,7001,563],"drafts":[9079]}'  # "<bos>The capital of France is" + " Paris"
+curl -s localhost:8080/verify -d '{"session":"s","n_past":7,"drafts":[108]}'                                     # later rounds: the last n_past and drafts
 curl -s 'localhost:8080/status?session=s'
 ```
 

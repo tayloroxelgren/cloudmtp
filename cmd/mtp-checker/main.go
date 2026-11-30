@@ -19,9 +19,9 @@ import (
 var backendDir string
 
 func main() {
-	listen := flag.String("listen", "127.0.0.1:8098", "address to serve on")
+	listen := flag.String("listen", ":8098", "address to serve on; the default takes requests from other machines")
 	model := flag.String("model", "", "checker model (.gguf)")
-	ctxLen := flag.Int("ctx", 65536, "tokens the KV cache holds")
+	ctxLen := flag.Int("ctx", 65536, "tokens the KV cache holds, shared by all sessions")
 	kv := flag.String("kv", "q8_0", "KV cache type: f16, q8_0, q4_0, ...")
 	sessions := flag.Int("max-sessions", 4, "sessions kept in the cache; the least recently used is evicted")
 	drafts := flag.Int("max-drafts", 4, "most drafts a request may carry")

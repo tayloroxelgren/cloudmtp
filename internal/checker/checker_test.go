@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/tayloroxelgren/cloudmtp/internal/protocol"
@@ -53,11 +54,15 @@ func (f *fakeCore) Decode(seq, pos int, tokens []int32, from int) ([]int32, erro
 	return out, nil
 }
 
-func verify(t *testing.T, svc *Service, session string, committed, drafts []int32) *protocol.Verdict {
+func req(session string, nPast int, committed, drafts []int32) *protocol.Request {
+	return &protocol.Request{Session: session, NPast: &nPast, Committed: committed, Drafts: drafts}
+}
+
+func verify(t *testing.T, svc *Service, session string, nPast int, committed, drafts []int32) *protocol.Verdict {
 	t.Helper()
-	v, err := svc.Verify(&protocol.Request{Session: session, Committed: committed, Drafts: drafts})
+	v, err := svc.Verify(req(session, nPast, committed, drafts))
 	if err != nil {
-		t.Fatalf("%s %v %v: %v", session, committed, drafts, err)
+		t.Fatalf("%s %d %v %v: %v", session, nPast, committed, drafts, err)
 	}
 	return v
 }
@@ -78,11 +83,13 @@ func TestRounds(t *testing.T) {
 		{nil, []int32{99}, 0, "[19]", 9},            // rejected at 0
 		{[]int32{50, 51}, nil, 0, "[52]", 12},       // new text after the pending token
 	}
+	nPast := 0
 	for i, st := range steps {
-		v := verify(t, svc, "s", st.committed, st.drafts)
+		v := verify(t, svc, "s", nPast, st.committed, st.drafts)
 		if v.Accepted != st.accepted || fmt.Sprint(v.Emitted) != st.emitted || v.NPast != st.nPast {
 			t.Errorf("step %d: %+v, want accepted %d, emitted %s, n_past %d", i, v, st.accepted, st.emitted, st.nPast)
 		}
+		nPast = v.NPast
 	}
 
 	// every token went into the cache exactly once, and the rejected drafts left
@@ -106,19 +113,24 @@ func TestRounds(t *testing.T) {
 func TestRefusalsLeaveTheCacheAlone(t *testing.T) {
 	core := newFakeCore(6)
 	svc := NewService(core, 2, 2)
-	verify(t, svc, "s", []int32{10, 11, 12}, nil) // holds 3, 13 pending
+	verify(t, svc, "s", 0, []int32{10, 11, 12}, nil) // holds 3, 13 pending
 	core.calls = nil
 
 	for name, tc := range map[string]struct {
-		req  protocol.Request
+		req  *protocol.Request
 		want error
 	}{
-		"no session":      {protocol.Request{Committed: []int32{1}}, ErrInvalid},
-		"too many drafts": {protocol.Request{Session: "s", Drafts: []int32{1, 2, 3}}, ErrInvalid},
-		"unknown session": {protocol.Request{Session: "new", Drafts: []int32{1}}, ErrUnknownSession},
-		"context full":    {protocol.Request{Session: "s", Drafts: []int32{14, 15}, Committed: []int32{1}}, ErrContextFull},
+		"no session":         {req("", 0, []int32{1}, nil), ErrInvalid},
+		"no n_past":          {&protocol.Request{Session: "s", Drafts: []int32{14}}, ErrInvalid},
+		"too many drafts":    {req("s", 3, nil, []int32{1, 2, 3}), ErrInvalid},
+		"start without text": {req("new", 0, nil, []int32{1}), ErrInvalid},
+		"unknown session":    {req("new", 3, nil, []int32{1}), ErrOutOfSync},
+		"n_past behind":      {req("s", 2, nil, []int32{14}), ErrOutOfSync},
+		"n_past ahead":       {req("s", 5, nil, []int32{14}), ErrOutOfSync},
+		"context full":       {req("s", 3, []int32{1}, []int32{14, 15}), ErrContextFull},
+		"restart too long":   {req("s", 0, make([]int32, 7), nil), ErrContextFull},
 	} {
-		if _, err := svc.Verify(&tc.req); !errors.Is(err, tc.want) {
+		if _, err := svc.Verify(tc.req); !errors.Is(err, tc.want) {
 			t.Errorf("%s: err = %v, want %v", name, err, tc.want)
 		}
 	}
@@ -126,46 +138,83 @@ func TestRefusalsLeaveTheCacheAlone(t *testing.T) {
 		t.Errorf("a refused request touched the model or created a session: %q", core.calls)
 	}
 	// the largest request that fits still works: 3 held + 13 + 2 drafts = 6
-	if v := verify(t, svc, "s", nil, []int32{14, 15}); v.NPast != 6 {
+	if v := verify(t, svc, "s", 3, nil, []int32{14, 15}); v.NPast != 6 {
 		t.Errorf("%+v", v)
 	}
 }
 
-func TestLeastRecentlyUsedSessionIsEvicted(t *testing.T) {
+func TestResentRequestIsAnsweredAgain(t *testing.T) {
 	core := newFakeCore(100)
 	svc := NewService(core, 2, 4)
-	verify(t, svc, "a", []int32{10, 11}, nil)
-	verify(t, svc, "b", []int32{50, 51}, nil)
-	verify(t, svc, "a", nil, []int32{13}) // b is now the least recently used
-	verify(t, svc, "c", []int32{70}, nil) // and makes room for c
+	verify(t, svc, "s", 0, []int32{10, 11}, nil)
+	first := verify(t, svc, "s", 2, nil, []int32{13, 99})
+	calls := len(core.calls)
 
-	if v := verify(t, svc, "a", nil, []int32{15}); fmt.Sprint(v.Emitted) != "[15 16]" {
-		t.Errorf("a lost its cache: %+v", v)
+	// the client lost the answer and sends the same request again
+	if again := verify(t, svc, "s", 2, nil, []int32{13, 99}); again != first || len(core.calls) != calls {
+		t.Errorf("resent request: %+v (first %+v), %d new model calls", again, first, len(core.calls)-calls)
 	}
-	if _, err := svc.Verify(&protocol.Request{Session: "b", Drafts: []int32{52}}); !errors.Is(err, ErrUnknownSession) {
+	// a different request from the old position is out of sync
+	if _, err := svc.Verify(req("s", 2, nil, []int32{13})); !errors.Is(err, ErrOutOfSync) {
+		t.Errorf("err = %v", err)
+	}
+	// n_past 0 starts the session over
+	if v := verify(t, svc, "s", 0, []int32{40}, []int32{41}); fmt.Sprint(v.Emitted) != "[41 42]" || fmt.Sprint(core.seqs[0]) != "[40 41]" {
+		t.Errorf("restart: %+v, cache %v", v, core.seqs[0])
+	}
+}
+
+func TestSessionsAreEvictedLeastRecentlyUsedFirst(t *testing.T) {
+	core := newFakeCore(12) // one cache of 12 tokens shared by the sessions
+	svc := NewService(core, 3, 4)
+	verify(t, svc, "a", 0, []int32{10, 11}, nil) // holds 2
+	verify(t, svc, "b", 0, []int32{50, 51}, nil) // holds 2
+	verify(t, svc, "a", 2, nil, []int32{13})     // holds 4; b is now the least recently used
+	verify(t, svc, "c", 0, []int32{70}, nil)     // holds 1: three sessions, the most allowed
+	verify(t, svc, "d", 0, []int32{80}, nil)     // a fourth evicts b
+
+	if _, err := svc.Verify(req("b", 2, nil, []int32{52})); !errors.Is(err, ErrOutOfSync) {
 		t.Errorf("b should be gone: %v", err)
 	}
-	if fmt.Sprint(core.seqs[1]) != "[70]" {
-		t.Errorf("c should reuse b's emptied sequence: %v", core.seqs)
-	}
-	// resending its context brings b back
-	if v := verify(t, svc, "b", []int32{50, 51}, []int32{52}); fmt.Sprint(v.Emitted) != "[52 53]" {
-		t.Errorf("b after resync: %+v", v)
+	// a 4 + c 1 + d 6 held: d's next 6 tokens fit only once a and c are gone
+	verify(t, svc, "d", 1, nil, []int32{82, 83, 84, 85})
+	verify(t, svc, "d", 6, []int32{1, 2, 3, 4, 5}, nil)
+	if svc.find("a") >= 0 || svc.find("c") >= 0 || svc.held() != 12 {
+		t.Errorf("sessions a %d, c %d, %d tokens held", svc.find("a"), svc.find("c"), svc.held())
 	}
 }
 
 func TestModelFailureDropsTheSession(t *testing.T) {
 	core := newFakeCore(100)
 	svc := NewService(core, 2, 4)
-	verify(t, svc, "s", []int32{10, 11}, nil)
+	verify(t, svc, "s", 0, []int32{10, 11}, nil)
 	core.err = errors.New("boom")
-	if _, err := svc.Verify(&protocol.Request{Session: "s", Drafts: []int32{12}}); err == nil || !strings.Contains(err.Error(), "boom") {
+	if _, err := svc.Verify(req("s", 2, nil, []int32{12})); err == nil || !strings.Contains(err.Error(), "boom") {
 		t.Fatalf("err = %v", err)
 	}
 	core.err = nil
-	if _, err := svc.Verify(&protocol.Request{Session: "s", Drafts: []int32{12}}); !errors.Is(err, ErrUnknownSession) {
+	if _, err := svc.Verify(req("s", 2, nil, []int32{12})); !errors.Is(err, ErrOutOfSync) {
 		t.Errorf("after a failed decode the session must start over: %v", err)
 	}
+}
+
+func TestConcurrentSessions(t *testing.T) {
+	svc := NewService(newFakeCore(1000), 4, 4)
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(id string, tok int32) {
+			defer wg.Done()
+			v, err := svc.Verify(req(id, 0, []int32{tok}, nil))
+			for r := 0; r < 20 && err == nil; r++ {
+				v, err = svc.Verify(req(id, v.NPast, nil, []int32{v.Emitted[len(v.Emitted)-1] + 1}))
+			}
+			if err != nil || v.NPast != 41 {
+				t.Errorf("%s: %+v, %v", id, v, err)
+			}
+		}(fmt.Sprint("s", i), int32(i*10))
+	}
+	wg.Wait()
 }
 
 func TestHTTP(t *testing.T) {
@@ -173,22 +222,17 @@ func TestHTTP(t *testing.T) {
 	defer srv.Close()
 
 	for _, tc := range []struct{ body, want string }{
-		{`{"session":"s","committed":[1,2]}`, `200 {"session":"s","accepted":0,"emitted":[3],"n_past":2,`},
-		{`{"session":"s","drafts":[4,9]}`, `200 {"session":"s","accepted":1,"emitted":[4,5],"n_past":4,`},
+		{`{"session":"s","n_past":0,"committed":[1,2]}`, `200 {"session":"s","accepted":0,"emitted":[3],"n_past":2,`},
+		{`{"session":"s","n_past":2,"drafts":[4,9]}`, `200 {"session":"s","accepted":1,"emitted":[4,5],"n_past":4,`},
 		{`{`, `400 {"error":`},
-		{`{"session":"s","bogus":1}`, `400 {"error":"json: unknown field \"bogus\""}`},
-		{`{"session":"s","drafts":[1,2,3]}`, `400 {"error":"invalid request: need a session and at most 2 drafts"}`},
-		{`{"session":"t","drafts":[1]}`, `409 {"error":"unknown session \"t\"`},
-		{`{"session":"s","committed":[1,2,3,4,5,6]}`, `413 {"error":"context full`},
+		{`{"session":"s","n_past":4,"bogus":1}`, `400 {"error":"json: unknown field \"bogus\""}`},
+		{`{"session":"s","drafts":[1]}`, `400 {"error":"invalid request: need a session, n_past and at most 2 drafts"}`},
+		{`{"session":"s","n_past":4,"drafts":[` + strings.Repeat("1,", 1<<19) + `1]}`, `400 {"error":"http: request body too large"}`},
+		{`{"session":"t","n_past":3,"drafts":[1]}`, `409 {"error":"out of sync: session \"t\" is not cached`},
+		{`{"session":"s","n_past":4,"committed":[1,2,3,4,5,6]}`, `413 {"error":"context full`},
 	} {
-		res, err := http.Post(srv.URL+"/verify", "application/json", strings.NewReader(tc.body))
-		if err != nil {
-			t.Fatal(err)
-		}
-		raw, _ := io.ReadAll(res.Body)
-		res.Body.Close()
-		if got := fmt.Sprintf("%d %s", res.StatusCode, raw); !strings.HasPrefix(got, tc.want) {
-			t.Errorf("%s:\n got %s\nwant %s...", tc.body, got, tc.want)
+		if got := post(t, srv.URL, tc.body); !strings.HasPrefix(got, tc.want) {
+			t.Errorf("%.60s:\n got %s\nwant %s...", tc.body, got, tc.want)
 		}
 	}
 
@@ -201,4 +245,23 @@ func TestHTTP(t *testing.T) {
 	if string(raw) != `{"ctx_len":10,"ok":true}`+"\n" {
 		t.Errorf("health: %s", raw)
 	}
+
+	core := newFakeCore(10)
+	core.err = errors.New("boom")
+	failing := httptest.NewServer(NewHandler(NewService(core, 2, 2)))
+	defer failing.Close()
+	if got := post(t, failing.URL, `{"session":"s","n_past":0,"committed":[1]}`); !strings.HasPrefix(got, `500 {"error":"session \"s\" dropped: boom"}`) {
+		t.Errorf("model failure: %s", got)
+	}
+}
+
+func post(t *testing.T, url, body string) string {
+	t.Helper()
+	res, err := http.Post(url+"/verify", "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	raw, _ := io.ReadAll(res.Body)
+	return fmt.Sprintf("%d %s", res.StatusCode, raw)
 }
